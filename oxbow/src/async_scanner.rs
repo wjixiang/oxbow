@@ -11,5 +11,5 @@ pub trait AsyncScanner {
         reader: R,
         batch_size: Option<usize>,
         limit: Option<usize>,
-    ) -> Pin<Box<dyn Stream<Item = Result<RecordBatch>>>>;
+    ) -> Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>;
 }

@@ -253,7 +253,7 @@ impl AsyncScanner for Scanner {
         reader: R,
         batch_size: Option<usize>,
         limit: Option<usize>,
-    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>> {
         let batch_size = batch_size.unwrap_or(1024);
         let gff_reader = noodles::gff::r#async::io::Reader::new(reader);
         let total: usize = 0;

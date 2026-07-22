@@ -296,17 +296,25 @@ impl AsyncScanner for Scanner {
         reader: R,
         batch_size: Option<usize>,
         limit: Option<usize>,
-    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>> {
         let batch_size = batch_size.unwrap_or(1024);
         let vcf_reader = noodles::vcf::r#async::io::Reader::new(reader);
         let total: usize = 0;
         let batch_builder = BatchBuilder::from_model(&self.model, self.header.clone(), batch_size)
             .expect("BatchBuilder construction should not fail");
 
+        // The header is embedded at the start of a VCF stream. The scanner already holds the
+        // header (constructed via `Scanner::new`), so we skip over the embedded header on the
+        // first iteration before reading records.
+        let started = false;
         let stream = stream::try_unfold(
-            (vcf_reader, total, batch_builder, batch_size, limit),
-            |state| async move {
-                let (mut vcf_reader, mut total, mut batch_builder, batch_size, limit) = state;
+            (vcf_reader, total, batch_builder, batch_size, limit, started),
+            |(mut vcf_reader, mut total, mut batch_builder, batch_size, limit, mut started)| async move {
+                if !started {
+                    vcf_reader.read_header().await?;
+                    started = true;
+                }
+
                 let mut count = 0;
                 let mut record = noodles::vcf::Record::default();
 
@@ -328,7 +336,7 @@ impl AsyncScanner for Scanner {
                     let batch = batch_builder.finish()?;
                     Ok(Some((
                         batch,
-                        (vcf_reader, total, batch_builder, batch_size, limit),
+                        (vcf_reader, total, batch_builder, batch_size, limit, started),
                     )))
                 }
             },
@@ -387,12 +395,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_async_scan_streams_batches() {
-        let record_data = "\
-sq0\t1\t.\tA\tT\t.\tPASS\tDP=30\t0/1
-sq0\t2\t.\tC\tG\t.\tPASS\tDP=50\t1/1
-sq0\t3\t.\tG\tA\t.\tPASS\tDP=10\t0/0
+        // A full VCF stream, including the embedded header, which the async scanner must skip.
+        let data = "\
+##fileformat=VCFv4.3
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample1
+sq0\t1\t.\tA\tT\t.\tPASS\tDP=30\tGT\t0/1
+sq0\t2\t.\tC\tG\t.\tPASS\tDP=50\tGT\t1/1
+sq0\t3\t.\tG\tA\t.\tPASS\tDP=10\tGT\t0/0
 ";
-        let reader = AsyncBufReader::new(record_data.as_bytes());
+        let reader = AsyncBufReader::new(data.as_bytes());
         let scanner = create_test_scanner();
         let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(2), None);
 

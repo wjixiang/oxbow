@@ -290,7 +290,7 @@ impl AsyncScanner for Scanner {
         reader: R,
         batch_size: Option<usize>,
         limit: Option<usize>,
-    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>> {
         let batch_size = batch_size.unwrap_or(1024);
         // The BAM async reader wraps the source in a BGZF decoder, so `reader` must be a raw
         // BGZF-compressed BAM stream.
