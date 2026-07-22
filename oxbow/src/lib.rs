@@ -30,6 +30,11 @@
 //!
 //! - FASTA, FASTQ, GFF, SAM, BAM, BCF (and VCF).
 //!
+//! The VCF async surface goes further and fully aligns with the sync scanner: in addition to
+//! the trait `scan`, [`variant::scanner::vcf::Scanner`](crate::variant::scanner::vcf::Scanner)
+//! exposes `scan_async_query` (TBI/CSI region queries driven by tokio + `noodles_tabix`),
+//! `scan_async_byte_ranges`, and `scan_async_virtual_ranges`.
+//!
 //! GTF, BED, CRAM, BigWig, and BigBed do not yet have async support (no record-level async
 //! reader is exposed by their upstream crates).
 //!

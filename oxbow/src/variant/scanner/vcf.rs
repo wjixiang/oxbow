@@ -5,8 +5,9 @@ use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
 use futures::{stream, Stream, StreamExt};
 use noodles::bgzf::VirtualPosition;
+use noodles::core::region::Interval;
 use noodles::csi::BinningIndex;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncSeekExt};
 
 use crate::async_scanner::AsyncScanner;
 use crate::batch::{Push, RecordBatchBuilder};
@@ -347,6 +348,352 @@ impl AsyncScanner for Scanner {
     }
 }
 
+impl Scanner {
+    /// Returns an async stream yielding record batches that intersect a genomic range query
+    /// resolved against a tabix (`.tbi`) or CSI (`.csi`) index.
+    ///
+    /// This is the async counterpart of [`Scanner::scan_query`]. The input reader must back a
+    /// raw BGZF-compressed VCF stream (e.g. a `tokio::fs::File` opened on `sample.vcf.gz`),
+    /// since the index stores BGZF virtual positions.
+    pub fn scan_async_query<R>(
+        &self,
+        fmt_reader: R,
+        region: Region,
+        index: &impl BinningIndex,
+        columns: Option<Vec<String>>,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> crate::Result<Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>>>
+    where
+        R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
+    {
+        let noodles_region = region.to_noodles()?;
+        let reference_sequence_name = noodles_region.name().to_string();
+        let interval = noodles_region.interval();
+
+        // The index is the canonical source for region -> chunk resolution. The noodles async
+        // `Reader::query` does this internally; we resolve here so the chunks can sit alongside
+        // the bgzf reader in the unfold state without self-referential borrows.
+        let index_header = index
+            .header()
+            .ok_or_else(|| OxbowError::not_found("Index header"))?;
+        let reference_sequence_id = index_header
+            .reference_sequence_names()
+            .get_index_of(reference_sequence_name.as_bytes())
+            .ok_or_else(|| {
+                OxbowError::invalid_input(format!(
+                    "Reference sequence '{}' not found in index header.",
+                    reference_sequence_name
+                ))
+            })?;
+        let chunks = index.query(reference_sequence_id, interval)?;
+
+        let batch_size = batch_size.unwrap_or(1024);
+        let batch_builder = self.build_batch_builder(columns, batch_size)?;
+
+        let total: usize = 0;
+        let chunk_idx: usize = 0;
+        // The header is read lazily on the first iteration so the caller can buffer construction
+        // outside the stream state. The reader here wraps the raw BGZF stream.
+        let bgzf_reader = noodles::bgzf::r#async::io::Reader::new(fmt_reader);
+        let vcf_reader = noodles::vcf::r#async::io::Reader::new(bgzf_reader);
+        let header = self.header.clone();
+        let stream = stream::try_unfold(
+            (
+                vcf_reader,
+                header,
+                chunks,
+                chunk_idx,
+                reference_sequence_name,
+                interval,
+                total,
+                batch_builder,
+                batch_size,
+                limit,
+                false, /* started */
+            ),
+            |(
+                mut vcf_reader,
+                header,
+                chunks,
+                mut chunk_idx,
+                reference_sequence_name,
+                interval,
+                mut total,
+                mut batch_builder,
+                batch_size,
+                limit,
+                mut started,
+            )| async move {
+                if !started {
+                    vcf_reader.read_header().await?;
+                    started = true;
+                }
+                if chunk_idx >= chunks.len() {
+                    return Ok::<Option<(arrow_array::RecordBatch, _)>, crate::OxbowError>(None);
+                }
+
+                let chunk = chunks[chunk_idx];
+                vcf_reader.get_mut().seek(chunk.start()).await?;
+
+                let mut count = 0;
+                let mut record = noodles::vcf::Record::default();
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match vcf_reader.read_record(&mut record).await {
+                        Ok(0) => {
+                            chunk_idx = chunks.len();
+                            break;
+                        }
+                        Ok(_) => {
+                            // Region intersection filtering (mirrors noodles' `intersects`
+                            // helper, which is `pub(crate)` in the upstream crate).
+                            if intersects(&header, &record, &reference_sequence_name, interval)? {
+                                batch_builder.push(&record)?;
+                                count += 1;
+                                total += 1;
+                            }
+                            let pos = vcf_reader.get_mut().virtual_position();
+                            if pos >= chunk.end() {
+                                chunk_idx += 1;
+                                break;
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 && chunk_idx >= chunks.len() {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (
+                            vcf_reader,
+                            header,
+                            chunks,
+                            chunk_idx,
+                            reference_sequence_name,
+                            interval,
+                            total,
+                            batch_builder,
+                            batch_size,
+                            limit,
+                            started,
+                        ),
+                    )))
+                }
+            },
+        )
+        .boxed();
+        Ok(stream)
+    }
+
+    /// Returns an async stream yielding record batches from specified file byte ranges.
+    ///
+    /// This is the async counterpart of [`Scanner::scan_byte_ranges`]. The input reader must be
+    /// seekable; each byte range `[start, end)` is read sequentially.
+    pub fn scan_async_byte_ranges<R>(
+        &self,
+        fmt_reader: R,
+        byte_ranges: Vec<(u64, u64)>,
+        columns: Option<Vec<String>>,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> crate::Result<Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>>>
+    where
+        R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
+    {
+        let batch_size = batch_size.unwrap_or(1024);
+        let batch_builder = self.build_batch_builder(columns, batch_size)?;
+
+        // Wrap once in a `BufReader` so we can both seek and do line-buffered reading for VCF
+        // record parsing. The buffer is invalidated on every seek via `BufReader::seek`.
+        let buf_reader = tokio::io::BufReader::new(fmt_reader);
+        let total: usize = 0;
+        let mut byte_ranges = byte_ranges;
+        // Sort ranges by start so iteration is well-defined.
+        byte_ranges.sort_by_key(|(s, _)| *s);
+        let stream = stream::try_unfold(
+            (
+                buf_reader,
+                byte_ranges,
+                0usize, /* range_idx */
+                total,
+                batch_builder,
+                batch_size,
+                limit,
+            ),
+            |(
+                mut buf_reader,
+                byte_ranges,
+                mut range_idx,
+                mut total,
+                mut batch_builder,
+                batch_size,
+                limit,
+            )| async move {
+                if range_idx >= byte_ranges.len() {
+                    return Ok::<Option<(arrow_array::RecordBatch, _)>, crate::OxbowError>(None);
+                }
+                let (start, end) = byte_ranges[range_idx];
+                // Position at the start of the current range. Tokio's `BufReader::seek`
+                // invalidates the internal buffer so the next read pulls from `start`.
+                buf_reader.seek(std::io::SeekFrom::Start(start)).await?;
+                let range_len = end.saturating_sub(start);
+
+                let mut count = 0;
+                let mut record = noodles::vcf::Record::default();
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    // Borrow the BufReader as `&mut` for the VCF reader; the borrow is dropped
+                    // after each `read_record` so we can call `seek`/`stream_position` later.
+                    let mut vcf_reader =
+                        noodles::vcf::r#async::io::Reader::new(&mut buf_reader);
+                    match vcf_reader.read_record(&mut record).await {
+                        Ok(0) => {
+                            range_idx = byte_ranges.len();
+                            break;
+                        }
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    let pos = buf_reader.stream_position().await?;
+                    if pos >= end || pos - start >= range_len {
+                        range_idx += 1;
+                        break;
+                    }
+                }
+
+                if count == 0 && range_idx >= byte_ranges.len() {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (
+                            buf_reader,
+                            byte_ranges,
+                            range_idx,
+                            total,
+                            batch_builder,
+                            batch_size,
+                            limit,
+                        ),
+                    )))
+                }
+            },
+        )
+        .boxed();
+        Ok(stream)
+    }
+
+    /// Returns an async stream yielding record batches from specified virtual position ranges.
+    ///
+    /// This is the async counterpart of [`Scanner::scan_virtual_ranges`]. Like the sync
+    /// version, the caller is responsible for positioning the reader at the start of records
+    /// (typically by reading the VCF header first); the virtual position ranges refer to those
+    /// post-header positions.
+    pub fn scan_async_virtual_ranges<R>(
+        &self,
+        fmt_reader: R,
+        vpos_ranges: Vec<(VirtualPosition, VirtualPosition)>,
+        columns: Option<Vec<String>>,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> crate::Result<Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>> + Send>>>
+    where
+        R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
+    {
+        let batch_size = batch_size.unwrap_or(1024);
+        let batch_builder = self.build_batch_builder(columns, batch_size)?;
+
+        let bgzf_reader = noodles::bgzf::r#async::io::Reader::new(fmt_reader);
+        let vcf_reader = noodles::vcf::r#async::io::Reader::new(bgzf_reader);
+        let total: usize = 0;
+        let mut vpos_ranges = vpos_ranges;
+        vpos_ranges.sort_by_key(|(s, _)| *s);
+        let stream = stream::try_unfold(
+            (vcf_reader, vpos_ranges, 0usize, total, batch_builder, batch_size, limit),
+            |(mut vcf_reader, vpos_ranges, mut range_idx, mut total, mut batch_builder, batch_size, limit)| async move {
+                if range_idx >= vpos_ranges.len() {
+                    return Ok::<Option<(arrow_array::RecordBatch, _)>, crate::OxbowError>(None);
+                }
+                let (start, end) = vpos_ranges[range_idx];
+                vcf_reader.get_mut().seek(start).await?;
+
+                let mut count = 0;
+                let mut record = noodles::vcf::Record::default();
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match vcf_reader.read_record(&mut record).await {
+                        Ok(0) => {
+                            range_idx = vpos_ranges.len();
+                            break;
+                        }
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    let pos = vcf_reader.get_mut().virtual_position();
+                    if pos >= end {
+                        range_idx += 1;
+                        break;
+                    }
+                }
+
+                if count == 0 && range_idx >= vpos_ranges.len() {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (vcf_reader, vpos_ranges, range_idx, total, batch_builder, batch_size, limit),
+                    )))
+                }
+            },
+        )
+        .boxed();
+        Ok(stream)
+    }
+}
+
+/// Region intersection check for VCF records.
+///
+/// Mirrors `noodles_vcf::io::reader::query::intersects` (which is `pub(crate)` upstream).
+/// Returns `Ok(true)` when the record overlaps `interval` on the same reference sequence as
+/// `reference_sequence_name`.
+fn intersects(
+    header: &noodles::vcf::Header,
+    record: &noodles::vcf::Record,
+    reference_sequence_name: &str,
+    interval: Interval,
+) -> crate::Result<bool> {
+    use noodles::vcf::variant::Record as _;
+
+    if record.reference_sequence_name().as_bytes() != reference_sequence_name.as_bytes() {
+        return Ok(false);
+    }
+
+    if interval.start().is_none() && interval.end().is_none() {
+        return Ok(true);
+    }
+
+    let start = match record.variant_start().transpose()? {
+        Some(s) => s,
+        None => return Ok(false),
+    };
+
+    let end = record.variant_end(header)?;
+    let record_interval = Interval::from(start..=end);
+    Ok(record_interval.intersects(interval))
+}
+
 fn resolve_chrom_id(
     header: &noodles::vcf::Header,
     index: &impl BinningIndex,
@@ -414,5 +761,131 @@ sq0\t3\t.\tG\tA\t.\tPASS\tDP=10\tGT\t0/0
         assert_eq!(batch.num_rows(), 1);
 
         assert!(stream.next().await.is_none());
+    }
+
+    fn read_fixture_header() -> noodles::vcf::Header {
+        let file = std::io::BufReader::new(std::fs::File::open("../fixtures/sample.vcf").unwrap());
+        let mut fmt_reader = noodles::vcf::io::Reader::new(file);
+        fmt_reader.read_header().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_query_with_tabix() {
+        let header = read_fixture_header();
+        let scanner = Scanner::with_model(
+            header,
+            crate::variant::model::ModelBuilder::new(read_fixture_header())
+                .genotype_fields(Select::Omit)
+                .samples(Select::Omit)
+                .build()
+                .unwrap(),
+        );
+
+        // `sample.vcf.gz.tbi` covers chr10..X; the tail of the file has records on `X`. A
+        // narrow query window over chr `X` is reliably non-empty.
+        let index = noodles::tabix::r#async::fs::read("../fixtures/sample.vcf.gz.tbi")
+            .await
+            .unwrap();
+        let region: Region = "X:1-200000000".parse().unwrap();
+
+        let file = tokio::fs::File::open("../fixtures/sample.vcf.gz").await.unwrap();
+        let mut stream = scanner
+            .scan_async_query(file, region, &index, None, Some(1024), None)
+            .unwrap();
+
+        let mut total = 0usize;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("batch should not error");
+            assert!(batch.num_rows() > 0);
+            total += batch.num_rows();
+        }
+        assert!(total > 0, "expected at least one record in X");
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_query_rejects_missing_region() {
+        let header = read_fixture_header();
+        let model = crate::variant::model::ModelBuilder::new(read_fixture_header())
+            .genotype_fields(Select::Omit)
+            .samples(Select::Omit)
+            .build()
+            .unwrap();
+        let scanner = Scanner::with_model(header, model);
+
+        let index = noodles::tabix::r#async::fs::read("../fixtures/sample.vcf.gz.tbi")
+            .await
+            .unwrap();
+        let region: Region = "does_not_exist:1-100".parse().unwrap();
+        let file = tokio::fs::File::open("../fixtures/sample.vcf.gz").await.unwrap();
+
+        let result = scanner.scan_async_query(file, region, &index, None, Some(1024), None);
+        assert!(result.is_err(), "expected error for unknown reference sequence");
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_byte_ranges() {
+        // Headerless VCF record lines — the scanner is positioned at records by the caller, as
+        // the async counterpart to the sync `scan_byte_ranges` which also doesn't read a header.
+        let data = b"sq0\t1\t.\tA\tT\t.\tPASS\t.\n\
+sq0\t2\t.\tC\tG\t.\tPASS\t.\n\
+sq0\t3\t.\tG\tA\t.\tPASS\t.\n";
+        let path = std::env::temp_dir().join("oxbow_async_byte_ranges.vcf");
+        std::fs::write(&path, data).unwrap();
+
+        let header = Header::builder()
+            .add_contig("sq0", Map::<Contig>::new())
+            .build();
+        let model = ModelBuilder::new(header.clone())
+            .genotype_fields(Select::Omit)
+            .samples(Select::Omit)
+            .build()
+            .unwrap();
+        let scanner = Scanner::with_model(header, model);
+
+        // byte ranges cover the full file; the scanner yields exactly the three records.
+        let byte_ranges = vec![(0, data.len() as u64)];
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let mut stream = scanner
+            .scan_async_byte_ranges(file, byte_ranges, None, Some(1024), None)
+            .unwrap();
+
+        let mut total = 0usize;
+        while let Some(batch) = stream.next().await {
+            total += batch.expect("batch should not error").num_rows();
+        }
+        assert_eq!(total, 3);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_virtual_ranges() {
+        let header = read_fixture_header();
+        let model = ModelBuilder::new(read_fixture_header())
+            .genotype_fields(Select::Omit)
+            .samples(Select::Omit)
+            .build()
+            .unwrap();
+        let scanner = Scanner::with_model(header, model);
+
+        // Read the embedded VCF header synchronously to learn the post-header BGZF virtual
+        // position; that becomes the starting point for our virtual ranges (consistent with the
+        // sync `scan_virtual_ranges` contract where the caller positions past the header).
+        let bgzf_file = std::fs::File::open("../fixtures/sample.vcf.gz").unwrap();
+        let mut bgzf_reader = noodles::bgzf::io::Reader::new(bgzf_file);
+        let mut vcf_reader = noodles::vcf::io::Reader::new(&mut bgzf_reader);
+        let _ = vcf_reader.read_header().unwrap();
+        let post_header_vpos = bgzf_reader.virtual_position();
+        let end = VirtualPosition::from(u64::MAX);
+
+        let file = tokio::fs::File::open("../fixtures/sample.vcf.gz").await.unwrap();
+        let mut stream = scanner
+            .scan_async_virtual_ranges(file, vec![(post_header_vpos, end)], None, Some(1024), None)
+            .unwrap();
+
+        let mut total = 0usize;
+        while let Some(batch) = stream.next().await {
+            total += batch.expect("batch should not error").num_rows();
+        }
+        assert!(total > 0, "expected records from full-file scan");
     }
 }
