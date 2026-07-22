@@ -8,14 +8,8 @@ updates:
       actions:
         patterns:
           - "*"
-  - package-ecosystem: "pip"
-    directory: "/py-oxbow"
-    schedule:
-      interval: "weekly"
   - package-ecosystem: "cargo"
     directories:
       - "/oxbow"
-      - "/py-oxbow"
-      - "/r-oxbow/src/rust"
     schedule:
       interval: "weekly"

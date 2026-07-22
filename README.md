@@ -1,24 +1,52 @@
-# oxbow <a href="https://github.com/abdenlab/oxbow"><img align="right" src="./docs/_static/logo.svg" height="38"></img></a>
+# oxbow <a href="https://github.com/wjixiang/oxbow"><img align="right" src="./docs/_static/logo.svg" height="38"></img></a>
 [![DOI](https://zenodo.org/badge/641466193.svg)](https://zenodo.org/doi/10.5281/zenodo.10573864)
-[![Docs](https://readthedocs.org/projects/cooler/badge/?version=latest)](https://app.readthedocs.org/projects/oxbow/)
+[![crates.io](https://img.shields.io/crates/v/oxbow.svg)](https://crates.io/crates/oxbow)
+[![docs.rs](https://docs.rs/oxbow/badge.svg)](https://docs.rs/oxbow/)
 
-Oxbow is a genomic data I/O library that models and translates next-generation sequencing (NGS) file formats into Apache [Arrow](https://arrow.apache.org/) representations, opening up genomic data to a richer ecosystem of computational tools. 
+Oxbow is a genomic data I/O library that models and translates next-generation sequencing (NGS) file formats into Apache [Arrow](https://arrow.apache.org/) representations, opening up genomic data to a richer ecosystem of computational tools.
 
-For example, through oxbow you can access conventional NGS files as in-memory or larger-than-memory data frames in Python, R, and more. Check out the [quickstart guide](https://oxbow.readthedocs.io/en/latest/getting-started/quickstart.html) to see how it works.
+Oxbow makes extensive use of the [`noodles`](https://github.com/zaeleus/noodles) and [`bigtools`](https://github.com/jackh726/bigtools) crates to parse genomic file formats.
 
-Read the [documentation](https://oxbow.readthedocs.io/).
+## Installation
 
-The project is organized as a multi-package monorepo with three main components:
+Add oxbow to your `Cargo.toml`:
 
-1. [**rs-oxbow**](https://crates.io/crates/oxbow) (`oxbow/`) - A reusable, Rust library providing core parsing and streaming functionality (https://docs.rs/oxbow/)
-2. [**py-oxbow**](https://pypi.org/project/oxbow/) (`py-oxbow/`) - Python bindings built with PyO3/maturin
-3. **r-oxbow** (`r-oxbow/`) - R bindings built with rextendr (minimal, under development)
+```toml
+[dependencies]
+oxbow = "0.8"
+```
 
-Data I/O is handled entirely in Rust, with rich high-level features exposed via Python and R.
+Or install the CLI:
 
-Learn more from our 
-[blog post](https://open.substack.com/pub/lifeinbytes/p/breaking-out-of-bioinformatic-data-silos?utm_campaign=post&utm_medium=web).
+```sh
+cargo install oxbow
+```
+
+## Documentation
+
+- [docs.rs/oxbow](https://docs.rs/oxbow/) — API documentation
+
+## Supported Formats
+
+| Format | Read | Index |
+|--------|------|-------|
+| BAM    | ✓    | ✓     |
+| SAM    | ✓    | —     |
+| CRAM   | ✓    | ✓     |
+| VCF    | ✓    | ✓     |
+| BCF    | ✓    | ✓     |
+| BED    | ✓    | ✓     |
+| GFF    | ✓    | —     |
+| GTF    | ✓    | —     |
+| FASTA  | ✓    | —     |
+| FASTQ  | ✓    | —     |
+| BigWig | ✓    | ✓     |
+| BigBed | ✓    | ✓     |
 
 ## Contributing
 
-Want to contribute? See the [contributing guide](https://oxbow.readthedocs.io/en/latest/contributing-guide/).
+Want to contribute? See the [contributing guide](docs/contributing-guide/).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

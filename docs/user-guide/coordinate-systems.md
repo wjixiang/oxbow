@@ -6,7 +6,7 @@ Oxbow lets you control the coordinate convention for the **output** in Arrow bat
 
 ## Notation
 
-SAM, VCF, and GFF use **1-based, fully-closed** intervals; BED, BigBed, and BigWig use **0-based, half-open** intervals. To make matters worse, some binary formats like BAM and BCF use 0-based representations internally while most tools surface those values as 1-based (but some don't). 
+SAM, VCF, and GFF use **1-based, fully-closed** intervals; BED, BigBed, and BigWig use **0-based, half-open** intervals. To make matters worse, some binary formats like BAM and BCF use 0-based representations internally while most tools surface those values as 1-based (but some don't).
 
 A helpful observation is that, numerically, the two conventions differ only in the encoding of the `start` coordinate. While conceptually muddled, a very useful _mnemonic_ terminology for distinguishing them is **"0-based start, 1-based end"** and **"1-based start, 1-based end"**.
 
@@ -21,29 +21,9 @@ Oxbow uses a compact two-character notation for coordinate conventions based on 
 
 Oxbow defaults to each format's native convention, so you only need to think about coordinate conventions if you want output that differs from the format's native convention — for example, normalizing every source to `"01"` before joining alignment records against BED features.
 
-## 1. Output via the `coords` argument
+## 1. Output via coordinate settings
 
-Every Python data source factory accepts a `coords` keyword argument:
-
-```python
-import oxbow as ox
-
-# Native: BAM positions are emitted 1-based.
-ds = ox.from_bam("data/sample.bam")
-ds.pl().select("rname", "pos", "end").head()
-
-# Coerce BAM positions to 0-based half-open to match BED tracks.
-ds = ox.from_bam("data/sample.bam", coords="01")
-ds.pl().select("rname", "pos", "end").head()
-```
-
-```python
-# Native: BED positions are emitted 0-based.
-ds = ox.from_bed("data/sample.bed")
-
-# Coerce BED positions to 1-based closed to match SAM/VCF.
-ds = ox.from_bed("data/sample.bed", coords="11")
-```
+Every scanner accepts a coordinate convention setting that controls how positions are emitted in the output Arrow batches. See the [API documentation](https://docs.rs/oxbow/latest/oxbow/) for scanner-specific details.
 
 Only the **start** column changes; end coordinates are the same in either convention.
 
@@ -53,31 +33,23 @@ Representations of query regions also need to be interpreted according to a conv
 
 ### Implicit notation: use the DataSource's convention
 
-Familiar `chr1:10000-20000` style, with optional `,` or `_` thousands separators:
+Familiar `chr1:10000-20000` style, with optional `,` or `_` thousands separators.
 
-```python
-ds.regions("chr1:10,000-20,000")
-ds.regions("chr1:10_000-20_000")
-ds.regions("chr1")               # whole chromosome
-```
-
-This notation is **ambiguous** — `chr1:10000-20000` could mean either convention depending on context. An oxbow DataSource interprets an implicit region string according to **its own `coords` setting**. 
-
-So `from_bam("...", coords="01").regions("chr1:10000-20000")` treats the region as 0-based half-open, matching the output it will produce.
+This notation is **ambiguous** — `chr1:10000-20000` could mean either convention depending on context. An oxbow scanner interprets an implicit region string according to **its own coordinate setting**.
 
 ### Bracket notation: explicit, self-describing
 
 If you want the region to mean the same thing regardless of context, use bracket notation. The brackets carry the coordinate convention in the string itself:
 
-```python
-ds.regions("chr1:[10000,20000)")   # 0-based half-open
-ds.regions("chr1:[10001,20000]")   # 1-based closed (same interval as above)
+```
+chr1:[10000,20000)   # 0-based half-open
+chr1:[10001,20000]   # 1-based closed (same interval as above)
 ```
 
-Bracket notation **overrides** any `coords` setting. Only `_` is accepted as a thousands separator in this form (since `,` separates start from end):
+Bracket notation **overrides** any coordinate setting. Only `_` is accepted as a thousands separator in this form (since `,` separates start from end):
 
-```python
-ds.regions("chr1:[10_000,20_000)")
+```
+chr1:[10_000,20_000)
 ```
 
 This is the recommended notation when a region is constructed somewhere far from the scanner that consumes it — for example, written into a config file, a CLI flag, or a pipeline manifest — because it is unambiguous on its own.

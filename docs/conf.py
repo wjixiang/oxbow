@@ -7,16 +7,9 @@
 from __future__ import annotations
 
 import os
-import sys
 from datetime import datetime
 
-sys.path.insert(0, os.path.abspath(".."))
-
-import oxbow
 import toml
-
-# Warning: do not change the path here. To use autodoc, you need to install the
-# package first.
 
 # -- Project information -----------------------------------------------------
 
@@ -31,27 +24,14 @@ crate_version = cargo_toml.get("package", {}).get("version", "unknown")
 
 # -- General configuration ---------------------------------------------------
 
-# Add any Sphinx extension module names here, as strings. They can be
-# extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
-# ones.
 extensions = [
     "myst_nb",
-    "sphinx.ext.autodoc",
-    "sphinx.ext.autosummary",
     "sphinx.ext.mathjax",
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "sphinx_copybutton",
     "sphinx_design",
 ]
-
-# Autosummary options
-autosummary_generate = True
-autodoc_default_options = {
-    "members": True,
-    "inherited-members": True,
-    # 'show-inheritance': True,
-}
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ["_templates"]
@@ -75,16 +55,14 @@ exclude_patterns = [
 
 # -- Options for HTML output -------------------------------------------------
 
-# The theme to use for HTML and HTML Help pages.  See the documentation for
-# a list of builtin themes.
-html_context = {"version": f"Python: v{oxbow.__version__} | Rust: v{crate_version}"}
+html_context = {"version": f"Rust: v{crate_version}"}
 html_theme = "sphinx_book_theme"
 html_theme_options = {
     "logo": {
         "image_light": "_static/oxbow-logo-wide-black.svg",
         "image_dark": "_static/oxbow-logo-wide-white.svg",
     },
-    "repository_url": "https://github.com/abdenlab/oxbow",
+    "repository_url": "https://github.com/wjixiang/oxbow",
     "use_repository_button": True,
     "home_page_in_toc": True,
     "primary_sidebar_end": ["version"],
@@ -92,7 +70,7 @@ html_theme_options = {
 html_favicon = "_static/favicon.ico"
 
 # Add any paths that contain custom static files (such as style sheets) here,
-# relative to this directory. They are copied after the builtin static files,
+# relative to this directory.  They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path: list[str] = ["_static"]
 html_css_files: list[str] = ["style.css"]
@@ -104,4 +82,4 @@ myst_enable_extensions = [
     "deflist",
 ]
 
-nb_execution_mode = "auto"
+nb_execution_mode = "off"

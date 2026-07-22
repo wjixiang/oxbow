@@ -1,2 +1,0 @@
-'Unknown columns: ["foo"]. Available: ["qname", "flag", "rname", "pos", "mapq", "cigar",
-    "rnext", "pnext", "tlen", "seq", "qual", "end"]'

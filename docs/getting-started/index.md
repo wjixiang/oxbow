@@ -7,5 +7,4 @@ This section will get you started using Oxbow.
 
 why
 installation
-quickstart
 ```

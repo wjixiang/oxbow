@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["oxbow", "py-oxbow", "r-oxbow/src/rust"]
+members = ["oxbow"]
 
 [workspace.dependencies]
 oxbow = { path = "oxbow" }

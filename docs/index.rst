@@ -44,7 +44,7 @@ Oxbow makes it easier to retrieve and manipulate data stored in conventional gen
       :link: api/index
       :link-type: doc
 
-      API references for Python, Rust, and R interfaces.
+      API references for Rust.
 
 
 .. toctree::
