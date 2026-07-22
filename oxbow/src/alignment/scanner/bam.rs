@@ -1,16 +1,21 @@
 use std::io::{BufRead, Read, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::BinningIndex;
+use tokio::io::AsyncBufRead;
 
 use crate::alignment::model::tag::TagScanner;
 use crate::alignment::model::BatchBuilder;
 use crate::alignment::scanner::batch_iterator::{BatchIterator, QueryBatchIterator};
 use crate::alignment::AlignmentModel;
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::util::query::{BgzfChunkReader, ByteRangeReader};
-use crate::{CoordSystem, Region, Select};
+use crate::{CoordSystem, Region, Result, Select};
 
 /// A BAM scanner.
 ///
@@ -279,10 +284,71 @@ impl Scanner {
     }
 }
 
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        let batch_size = batch_size.unwrap_or(1024);
+        // The BAM async reader wraps the source in a BGZF decoder, so `reader` must be a raw
+        // BGZF-compressed BAM stream.
+        let bam_reader = noodles::bam::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder = BatchBuilder::from_model(&self.model, self.header.clone(), batch_size)
+            .expect("BatchBuilder construction should not fail");
+
+        // The header is embedded at the start of a BAM stream. The scanner already holds the
+        // header (constructed via `Scanner::new`), so we skip over the embedded header on the
+        // first iteration before reading records.
+        let started = false;
+        let stream = stream::try_unfold(
+            (bam_reader, total, batch_builder, batch_size, limit, started),
+            |(mut bam_reader, mut total, mut batch_builder, batch_size, limit, mut started)| async move {
+                if !started {
+                    bam_reader.read_header().await?;
+                    started = true;
+                }
+
+                let mut count = 0;
+                let mut record = noodles::bam::Record::default();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match bam_reader.read_record(&mut record).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (bam_reader, total, batch_builder, batch_size, limit, started),
+                    )))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use std::num::NonZero;
+    use tokio::io::BufReader as AsyncBufReader;
 
     fn mt_reader() -> (
         noodles::sam::Header,
@@ -298,6 +364,15 @@ mod tests {
         (header, fmt_reader)
     }
 
+    fn read_header() -> noodles::sam::Header {
+        let file = std::fs::File::open("../fixtures/sample.bam").unwrap();
+        let mt_reader = noodles::bgzf::io::MultithreadedReader::with_worker_count(
+            NonZero::new(2usize).unwrap(),
+            file,
+        );
+        let mut fmt_reader = noodles::bam::io::Reader::from(mt_reader);
+        fmt_reader.read_header().unwrap()
+    }
     #[test]
     fn test_scan_with_multithreaded_reader() {
         let (header, fmt_reader) = mt_reader();
@@ -324,5 +399,28 @@ mod tests {
         let batch = batches.next().unwrap().unwrap();
         assert!(batch.num_rows() > 0);
         assert!(batch.num_columns() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let header = read_header();
+        let scanner = Scanner::new(header, Select::All, None, CoordSystem::OneClosed).unwrap();
+
+        let file = tokio::fs::File::open("../fixtures/sample.bam").await.unwrap();
+        let reader = AsyncBufReader::new(file);
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(4), None);
+
+        // sample.bam has 10 records; batches should be 4, 4, 2.
+        let batch = stream.next().await.expect("expected first batch").unwrap();
+        assert_eq!(batch.num_rows(), 4);
+        assert!(batch.num_columns() > 0);
+
+        let batch = stream.next().await.expect("expected second batch").unwrap();
+        assert_eq!(batch.num_rows(), 4);
+
+        let batch = stream.next().await.expect("expected third batch").unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        assert!(stream.next().await.is_none());
     }
 }

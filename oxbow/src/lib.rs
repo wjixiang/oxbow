@@ -8,7 +8,7 @@
 //!
 //! ⚠️ The Rust API is under active development and is not yet stable. The API may change in future releases.
 //!
-//! [Source on GitHub](https://github.com/abdenlab/oxbow).
+//! [Source on GitHub](https://github.com/wjixiang/oxbow).
 //!
 //!
 //! ## Features
@@ -18,6 +18,20 @@
 //! - 🔍 Support for compression, indexing, column projection, and genomic range querying.
 //! - 🔧 Support for nested fields and complex, typed schemas (e.g., SAM tags,
 //!   VCF `INFO` and `FORMAT` fields, AutoSql, etc.).
+//!
+//!
+//! ## Async scanning
+//!
+//! In addition to the synchronous [`arrow::record_batch::RecordBatchReader`] scanners,
+//! several formats implement the [`AsyncScanner`](crate::async_scanner::AsyncScanner) trait,
+//! which streams `RecordBatch`es via a `futures::Stream` driven by a tokio runtime. The async
+//! `scan` reads records from a `tokio::io::AsyncBufRead` source (a raw BGZF stream for BAM/BCF)
+//! and supports a batch size and row limit:
+//!
+//! - FASTA, FASTQ, GFF, SAM, BAM, BCF (and VCF).
+//!
+//! GTF, BED, CRAM, BigWig, and BigBed do not yet have async support (no record-level async
+//! reader is exposed by their upstream crates).
 //!
 //!
 //! ## Scanners

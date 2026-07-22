@@ -1,16 +1,21 @@
 use std::io::{BufRead, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::BinningIndex;
+use tokio::io::AsyncBufRead;
 
 use crate::alignment::model::tag::TagScanner;
 use crate::alignment::model::BatchBuilder;
 use crate::alignment::scanner::batch_iterator::{BatchIterator, QueryBatchIterator};
 use crate::alignment::AlignmentModel;
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::util::query::{BgzfChunkReader, ByteRangeReader};
-use crate::{CoordSystem, Region, Select};
+use crate::{CoordSystem, Region, Result, Select};
 
 /// A SAM scanner.
 ///
@@ -276,5 +281,94 @@ impl Scanner {
         let fmt_reader = noodles::sam::io::Reader::new(range_reader);
         let batch_iter = BatchIterator::new(fmt_reader, batch_builder, batch_size, limit);
         Ok(batch_iter)
+    }
+}
+
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        let batch_size = batch_size.unwrap_or(1024);
+        let sam_reader = noodles::sam::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder = BatchBuilder::from_model(&self.model, self.header.clone(), batch_size)
+            .expect("BatchBuilder construction should not fail");
+
+        // The header is embedded at the start of a SAM stream. The scanner already holds the
+        // header (constructed via `Scanner::new`), so we skip over the embedded header on the
+        // first iteration before reading records.
+        let started = false;
+        let stream = stream::try_unfold(
+            (sam_reader, total, batch_builder, batch_size, limit, started),
+            |(mut sam_reader, mut total, mut batch_builder, batch_size, limit, mut started)| async move {
+                if !started {
+                    sam_reader.read_header().await?;
+                    started = true;
+                }
+
+                let mut count = 0;
+                let mut record = noodles::sam::Record::default();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match sam_reader.read_record(&mut record).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (sam_reader, total, batch_builder, batch_size, limit, started),
+                    )))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use tokio::io::BufReader as AsyncBufReader;
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let data = "\
+@HD\tVN:1.6\tSO:coordinate
+@SQ\tSN:sq0\tLN:100
+r001\t83\tsq0\t1\t30\t10M\t=\t1\t10\tACGTACGTAC\t!!!!!!!!!!!
+r002\t99\tsq0\t10\t30\t5M\t*\t0\t0\tACGTA\t!!!!!
+r003\t0\tsq0\t20\t30\t4M\t*\t0\t0\tACGT\t!!!!
+";
+        let mut sync_reader = noodles::sam::io::Reader::new(data.as_bytes());
+        let header = sync_reader.read_header().unwrap();
+        let scanner = Scanner::new(header, Select::All, None, CoordSystem::OneClosed).unwrap();
+
+        let reader = AsyncBufReader::new(data.as_bytes());
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(2), None);
+
+        let batch = stream.next().await.expect("expected first batch").unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let batch = stream.next().await.expect("expected second batch").unwrap();
+        assert_eq!(batch.num_rows(), 1);
+
+        assert!(stream.next().await.is_none());
     }
 }

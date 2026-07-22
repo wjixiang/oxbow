@@ -1,13 +1,18 @@
 use std::io::{BufRead, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
+use tokio::io::AsyncBufRead;
 
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::sequence::model::BatchBuilder;
 use crate::sequence::model::Model;
 use crate::sequence::scanner::batch_iterator::BatchIterator;
 use crate::util::query::{BgzfChunkReader, ByteRangeReader};
-use crate::Select;
+use crate::{Result, Select};
 use noodles::bgzf::VirtualPosition;
 
 /// A FASTQ scanner.
@@ -132,9 +137,56 @@ impl Scanner {
     }
 }
 
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        let batch_size = batch_size.unwrap_or(1024);
+        let fastq_reader = noodles::fastq::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder =
+            BatchBuilder::from_model(&self.model, batch_size).expect("BatchBuilder construction should not fail");
+
+        let stream = stream::try_unfold(
+            (fastq_reader, total, batch_builder, batch_size, limit),
+            |(mut fastq_reader, mut total, mut batch_builder, batch_size, limit)| async move {
+                let mut count = 0;
+                let mut record = noodles::fastq::Record::default();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match fastq_reader.read_record(&mut record).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((batch, (fastq_reader, total, batch_builder, batch_size, limit))))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use tokio::io::BufReader as AsyncBufReader;
 
     #[test]
     fn test_scanner_default() {
@@ -187,5 +239,22 @@ mod tests {
         let batch = batch_iter.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2);
         assert!(batch_iter.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let data = b"@SEQ_ID\nGATTA\n+\n!!!!!\n@SEQ_ID2\nCATTAG\n+\n!!!!!!\n@SEQ_ID3\nTTAGGA\n+\n!!!!!!\n";
+        let reader = AsyncBufReader::new(&data[..]);
+
+        let scanner = Scanner::new(Select::All).unwrap();
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(2), None);
+
+        let batch = stream.next().await.expect("expected first batch").unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let batch = stream.next().await.expect("expected second batch").unwrap();
+        assert_eq!(batch.num_rows(), 1);
+
+        assert!(stream.next().await.is_none());
     }
 }

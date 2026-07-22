@@ -1,18 +1,23 @@
 use std::io::{BufRead, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::binning_index;
 use noodles::csi::BinningIndex;
+use tokio::io::AsyncBufRead;
 
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::gxf::model::attribute::AttributeScanner;
 use crate::gxf::model::attribute::Push as _;
 use crate::gxf::model::BatchBuilder;
 use crate::gxf::model::Model;
 use crate::gxf::scanner::batch_iterator::{BatchIterator, QueryBatchIterator};
 use crate::util::query::{BgzfChunkReader, ByteRangeReader};
-use crate::{CoordSystem, OxbowError, Region, Select};
+use crate::{CoordSystem, OxbowError, Region, Result, Select};
 
 /// A GFF scanner.
 ///
@@ -239,5 +244,81 @@ impl Scanner {
         let fmt_reader = noodles::gff::io::Reader::new(range_reader);
         let batch_iter = BatchIterator::new(fmt_reader, batch_builder, batch_size, limit);
         Ok(batch_iter)
+    }
+}
+
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        let batch_size = batch_size.unwrap_or(1024);
+        let gff_reader = noodles::gff::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder =
+            BatchBuilder::from_model(&self.model, batch_size).expect("BatchBuilder construction should not fail");
+
+        let stream = stream::try_unfold(
+            (gff_reader, total, batch_builder, batch_size, limit),
+            |(mut gff_reader, mut total, mut batch_builder, batch_size, limit)| async move {
+                let mut count = 0;
+                let mut line = noodles::gff::Line::default();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match gff_reader.read_line(&mut line).await {
+                        Ok(0) => break,
+                        Ok(_) => match line.as_record() {
+                            Some(Ok(record)) => {
+                                batch_builder.push(&record)?;
+                                count += 1;
+                                total += 1;
+                            }
+                            Some(Err(e)) => return Err(e.into()),
+                            None => continue,
+                        },
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((batch, (gff_reader, total, batch_builder, batch_size, limit))))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use tokio::io::BufReader as AsyncBufReader;
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let data = "\
+sq0\tTOOL\tgene\t1\t100\t.\t+\t.\tID=gene0
+sq0\tTOOL\tmRNA\t10\t90\t.\t+\t.\tID=mrna0
+sq0\tTOOL\texon\t10\t40\t.\t+\t.\tID=exon0
+";
+        let reader = AsyncBufReader::new(data.as_bytes());
+        let scanner = Scanner::new(None, Select::All, None, CoordSystem::OneClosed).unwrap();
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(2), None);
+
+        let batch = stream.next().await.expect("expected first batch").unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let batch = stream.next().await.expect("expected second batch").unwrap();
+        assert_eq!(batch.num_rows(), 1);
+
+        assert!(stream.next().await.is_none());
     }
 }

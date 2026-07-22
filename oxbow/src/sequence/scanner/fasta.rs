@@ -1,12 +1,18 @@
 use std::io::{BufRead, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
+use noodles::fasta::record::{Definition, Sequence};
+use tokio::io::AsyncBufRead;
 
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::sequence::model::BatchBuilder;
 use crate::sequence::model::Model;
 use crate::sequence::scanner::batch_iterator::{BatchIterator, QueryBatchIterator};
-use crate::{CoordSystem, Region, Select};
+use crate::{CoordSystem, Region, Result, Select};
 
 /// A FASTA scanner.
 ///
@@ -122,11 +128,75 @@ impl Scanner {
     }
 }
 
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        // Reference sequences are often large, so default to one record per batch
+        // (matching the synchronous scanner).
+        let batch_size = batch_size.unwrap_or(1);
+        let fasta_reader = noodles::fasta::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder =
+            BatchBuilder::from_model(&self.model, batch_size).expect("BatchBuilder construction should not fail");
+
+        let stream = stream::try_unfold(
+            (fasta_reader, total, batch_builder, batch_size, limit),
+            |(mut fasta_reader, mut total, mut batch_builder, batch_size, limit)| async move {
+                let mut count = 0;
+                let mut definition_buf = String::new();
+                let mut sequence_buf = Vec::new();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    definition_buf.clear();
+                    let definition = match fasta_reader.read_definition(&mut definition_buf).await {
+                        Ok(0) => break,
+                        Ok(_) => match definition_buf.parse::<Definition>() {
+                            Ok(def) => def,
+                            Err(e) => {
+                                return Err(crate::OxbowError::invalid_data(e.to_string()))
+                            }
+                        },
+                        Err(e) => return Err(e.into()),
+                    };
+
+                    sequence_buf.clear();
+                    match fasta_reader.read_sequence(&mut sequence_buf).await {
+                        Ok(_) => {
+                            let record =
+                                noodles::fasta::Record::new(definition, Sequence::from(sequence_buf.clone()));
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((batch, (fasta_reader, total, batch_builder, batch_size, limit))))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use noodles::fasta::fai;
     use std::io::BufReader;
+    use tokio::io::BufReader as AsyncBufReader;
 
     #[test]
     fn test_scanner_default() {
@@ -190,5 +260,22 @@ mod tests {
         let batch = batch_iter.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert!(batch_iter.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let data = b">seq1\nACGTACGTACGT\n>seq2\nTGCATGCATGCA\n>seq3\nGATTACAGATTACA\n";
+        let reader = AsyncBufReader::new(&data[..]);
+
+        let scanner = Scanner::new(Select::All, CoordSystem::OneClosed).unwrap();
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(2), None);
+
+        let batch = stream.next().await.expect("expected first batch").unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let batch = stream.next().await.expect("expected second batch").unwrap();
+        assert_eq!(batch.num_rows(), 1);
+
+        assert!(stream.next().await.is_none());
     }
 }

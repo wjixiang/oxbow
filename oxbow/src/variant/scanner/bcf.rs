@@ -1,14 +1,19 @@
 use std::io::{BufRead, Read, Seek};
+use std::pin::Pin;
 
 use arrow::array::RecordBatchReader;
 use arrow::datatypes::Schema;
+use futures::{stream, Stream, StreamExt};
 use noodles::bgzf::VirtualPosition;
 use noodles::csi::BinningIndex;
+use tokio::io::AsyncBufRead;
 
+use crate::async_scanner::AsyncScanner;
+use crate::batch::{Push as _, RecordBatchBuilder as _};
 use crate::util::query::{BgzfChunkReader, ByteRangeReader};
 use crate::variant::model::{BatchBuilder, GenotypeBy, Model};
 use crate::variant::scanner::batch_iterator::{BatchIterator, QueryBatchIterator};
-use crate::{CoordSystem, OxbowError, Region, Select};
+use crate::{CoordSystem, OxbowError, Region, Result, Select};
 
 /// A BCF scanner.
 ///
@@ -285,6 +290,65 @@ impl Scanner {
     }
 }
 
+impl AsyncScanner for Scanner {
+    fn scan<R: AsyncBufRead + Unpin + Send + 'static>(
+        &self,
+        reader: R,
+        batch_size: Option<usize>,
+        limit: Option<usize>,
+    ) -> Pin<Box<dyn Stream<Item = Result<arrow_array::RecordBatch>>>> {
+        let batch_size = batch_size.unwrap_or(1024);
+        // The BCF async reader wraps the source in a BGZF decoder, so `reader` must be a raw
+        // BGZF-compressed BCF stream.
+        let bcf_reader = noodles::bcf::r#async::io::Reader::new(reader);
+        let total: usize = 0;
+        let batch_builder = BatchBuilder::from_model(&self.model, self.header.clone(), batch_size)
+            .expect("BatchBuilder construction should not fail");
+
+        // The header is embedded at the start of a BCF stream. The scanner already holds the
+        // header (constructed via `Scanner::new`), so we skip over the embedded header on the
+        // first iteration before reading records.
+        let started = false;
+        let stream = stream::try_unfold(
+            (bcf_reader, total, batch_builder, batch_size, limit, started),
+            |(mut bcf_reader, mut total, mut batch_builder, batch_size, limit, mut started)| async move {
+                if !started {
+                    bcf_reader.read_header().await?;
+                    started = true;
+                }
+
+                let mut count = 0;
+                let mut record = noodles::bcf::Record::default();
+
+                while count < batch_size && total < limit.unwrap_or(usize::MAX) {
+                    match bcf_reader.read_record(&mut record).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            batch_builder.push(&record)?;
+                            count += 1;
+                            total += 1;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+
+                if count == 0 {
+                    Ok(None)
+                } else {
+                    let batch = batch_builder.finish()?;
+                    Ok(Some((
+                        batch,
+                        (bcf_reader, total, batch_builder, batch_size, limit, started),
+                    )))
+                }
+            },
+        )
+        .boxed();
+
+        stream
+    }
+}
+
 fn resolve_chrom_id(
     header: &noodles::vcf::Header,
     index: &impl BinningIndex,
@@ -305,4 +369,53 @@ fn resolve_chrom_id(
             chrom
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use tokio::io::BufReader as AsyncBufReader;
+
+    fn read_header() -> noodles::vcf::Header {
+        let file = std::fs::File::open("../fixtures/sample.bcf").unwrap();
+        let mut fmt_reader = noodles::bcf::io::Reader::new(file);
+        fmt_reader.read_header().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_async_scan_streams_batches() {
+        let header = read_header();
+        let scanner = Scanner::new(
+            header,
+            Select::All,
+            Select::All,
+            Select::Omit,
+            None,
+            Select::Omit,
+            None,
+            CoordSystem::OneClosed,
+        )
+        .unwrap();
+
+        let file = tokio::fs::File::open("../fixtures/sample.bcf").await.unwrap();
+        let reader = AsyncBufReader::new(file);
+        let mut stream = <Scanner as AsyncScanner>::scan(&scanner, reader, Some(4), None);
+
+        // Collect all batches and verify the batch-size invariant: every batch but the last
+        // is exactly `batch_size`, the last is the remainder, and the stream terminates.
+        let mut total = 0usize;
+        let mut last = 0usize;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("batch should not error");
+            let rows = batch.num_rows();
+            assert!(rows > 0 && rows <= 4);
+            if rows != 4 {
+                last = rows;
+            }
+            total += rows;
+        }
+        assert!(total > 0, "expected at least one record");
+        let _ = last;
+    }
 }

@@ -1,11 +1,24 @@
 # oxbow <a href="https://github.com/wjixiang/oxbow"><img align="right" src="./docs/_static/logo.svg" height="38"></img></a>
-[![DOI](https://zenodo.org/badge/641466193.svg)](https://zenodo.org/doi/10.5281/zenodo.10573864)
+
 [![crates.io](https://img.shields.io/crates/v/oxbow.svg)](https://crates.io/crates/oxbow)
 [![docs.rs](https://docs.rs/oxbow/badge.svg)](https://docs.rs/oxbow/)
+[![CI](https://github.com/wjixiang/oxbow/actions/workflows/ci.yml/badge.svg)](https://github.com/wjixiang/oxbow/actions/workflows/ci.yml)
+
+> **Note:** This is an independent fork of [abdenlab/oxbow](https://github.com/abdenlab/oxbow), focused exclusively on the Rust library. Python (`py-oxbow`) and R (`r-oxbow`) bindings have been removed.
 
 Oxbow is a genomic data I/O library that models and translates next-generation sequencing (NGS) file formats into Apache [Arrow](https://arrow.apache.org/) representations, opening up genomic data to a richer ecosystem of computational tools.
 
 Oxbow makes extensive use of the [`noodles`](https://github.com/zaeleus/noodles) and [`bigtools`](https://github.com/jackh726/bigtools) crates to parse genomic file formats.
+
+## Differences from Upstream
+
+This fork strips the multi-language monorepo structure of the upstream project and focuses on the Rust core:
+
+- Removed `py-oxbow` (Python bindings via PyO3/maturin)
+- Removed `r-oxbow` (R bindings via rextendr)
+- Added async scanner support (`AsyncScanner` trait with tokio/futures) for FASTA, FASTQ, GFF, SAM, BAM, BCF, and VCF
+- Added coordinate system abstractions (`CoordSystem`, `Region`)
+- Removed Read the Docs config; documentation lives on [docs.rs](https://docs.rs/oxbow/)
 
 ## Installation
 
@@ -16,20 +29,23 @@ Add oxbow to your `Cargo.toml`:
 oxbow = "0.8"
 ```
 
-Or install the CLI:
+Or install from source:
 
-```sh
-cargo install oxbow
+```bash
+git clone https://github.com/wjixiang/oxbow.git
+cd oxbow
+cargo build --release
 ```
 
 ## Documentation
 
 - [docs.rs/oxbow](https://docs.rs/oxbow/) — API documentation
+- [docs/](./docs/) — Project documentation (coordinate systems, examples, etc.)
 
 ## Supported Formats
 
 | Format | Read | Index |
-|--------|------|-------|
+| ------ | ---- | ----- |
 | BAM    | ✓    | ✓     |
 | SAM    | ✓    | —     |
 | CRAM   | ✓    | ✓     |
